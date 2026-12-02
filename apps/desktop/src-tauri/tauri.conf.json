@@ -1,0 +1,67 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Strayport",
+  "version": "0.3.0",
+  "identifier": "io.github.phonepyae.strayport",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Strayport",
+        "width": 380,
+        "height": 560,
+        "resizable": false,
+        "decorations": false,
+        "visible": false,
+        "skipTaskbar": true,
+        "alwaysOnTop": true,
+        "focus": true,
+        "shadow": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "app",
+      "dmg",
+      "msi",
+      "nsis"
+    ],
+    "category": "DeveloperTool",
+    "shortDescription": "Find the dev servers you forgot about.",
+    "longDescription": "Strayport shows every port that's listening on your machine, which project it belongs to, and stops it with one click.",
+    "copyright": "Copyright (c) 2026 Bob Phone Pyae",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQ0NzA4MThCNDIxMDJGREMKUldUY0x4QkNpNEZ3MUJQWFpHZnRmQnVQTnZZRDdLa0IrRFY0bnFGV05wc2Y3QjRpbXRJdE5OZDcK",
+      "endpoints": [
+        "https://github.com/PhonePyae/strayport/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

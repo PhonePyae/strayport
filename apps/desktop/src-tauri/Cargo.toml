@@ -1,0 +1,33 @@
+[package]
+name = "strayport-desktop"
+description = "Strayport desktop app: menu bar (macOS) and system tray (Windows)"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/PhonePyae/strayport"
+rust-version = "1.88"
+
+# Separate workspace from the CLI (see the root Cargo.toml `exclude`).
+[workspace]
+
+[lib]
+name = "strayport_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+strayport-core = { path = "../../../crates/core" }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-positioner = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri-plugin-updater = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"
+panic = "abort"

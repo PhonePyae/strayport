@@ -5,8 +5,9 @@
 
 use super::{ProcessSource, Signal, SignalOutcome};
 use crate::error::Result;
-use crate::model::{ProcessInfo, RawSocket};
+use crate::model::{Ancestor, ProcessBrief, ProcessInfo, RawSocket};
 use libc::{c_char, c_int, c_void};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -30,6 +31,7 @@ const OFF_TCP_STATE: usize = 344;
 const PROC_PIDFDSOCKETINFO: c_int = 3;
 const SOCKINFO_TCP: i32 = 2;
 const TSI_S_LISTEN: i32 = 1;
+const TSI_S_ESTABLISHED: i32 = 4;
 const INI_IPV6: u8 = 0x2;
 const PROC_FLAG_CONTROLT: u32 = 0x80;
 /// `pbi_status` of a zombie: exited, waiting to be reaped by its parent.
@@ -136,8 +138,9 @@ fn socket_info(pid: c_int, fd: i32) -> Option<SocketFdInfo> {
     (got as usize == SOCKET_FDINFO_SIZE).then_some(info)
 }
 
-fn listening_address(info: &SocketFdInfo) -> Option<(u16, IpAddr)> {
-    if info.i32_at(OFF_SOI_KIND) != SOCKINFO_TCP || info.i32_at(OFF_TCP_STATE) != TSI_S_LISTEN {
+/// TCP state, local port and local address of a socket, if it's TCP/IP.
+fn tcp_socket(info: &SocketFdInfo) -> Option<(i32, u16, IpAddr)> {
+    if info.i32_at(OFF_SOI_KIND) != SOCKINFO_TCP {
         return None;
     }
     let family = info.i32_at(OFF_SOI_FAMILY);
@@ -156,7 +159,14 @@ fn listening_address(info: &SocketFdInfo) -> Option<(u16, IpAddr)> {
         b.copy_from_slice(&info.0[OFF_TCP_LADDR4..OFF_TCP_LADDR4 + 4]);
         IpAddr::V4(Ipv4Addr::from(b))
     };
-    Some((port, addr))
+    Some((info.i32_at(OFF_TCP_STATE), port, addr))
+}
+
+fn listening_address(info: &SocketFdInfo) -> Option<(u16, IpAddr)> {
+    match tcp_socket(info)? {
+        (TSI_S_LISTEN, port, addr) => Some((port, addr)),
+        _ => None,
+    }
 }
 
 const SCAN_THREADS: usize = 4;
@@ -196,6 +206,25 @@ fn c_chars_to_string(chars: &[c_char]) -> String {
         .map(|&c| c as u8)
         .collect();
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Parent and name of any process, including other users' (`login` runs as
+/// root between Terminal and the shell), which `PROC_PIDTBSDINFO` refuses.
+fn short_info(pid: c_int) -> Option<libc::proc_bsdshortinfo> {
+    // SAFETY: proc_bsdshortinfo is plain old data; all-zero is a valid value.
+    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<libc::proc_bsdshortinfo>() as c_int;
+    // SAFETY: `info` is a writable buffer of exactly `size` bytes.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdshortinfo).cast::<c_void>(),
+            size,
+        )
+    };
+    (got == size).then_some(info)
 }
 
 fn bsd_info(pid: c_int) -> std::result::Result<libc::proc_bsdinfo, i32> {
@@ -295,9 +324,11 @@ fn arg_max() -> usize {
     })
 }
 
-/// Command line via `KERN_PROCARGS2`: `argc` (i32), exec path, NUL padding,
-/// then `argc` NUL-terminated arguments.
-fn command_line(pid: c_int) -> Vec<String> {
+/// Command line and launch environment via `KERN_PROCARGS2`: `argc` (i32),
+/// exec path, NUL padding, `argc` NUL-terminated arguments, then the
+/// environment as `KEY=VALUE` strings. Only keys in
+/// [`crate::origin::ENV_KEYS`] are kept.
+fn command_line(pid: c_int) -> (Vec<String>, BTreeMap<String, String>) {
     let mut buf = vec![0u8; arg_max()];
     let mut len = buf.len();
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
@@ -313,23 +344,34 @@ fn command_line(pid: c_int) -> Vec<String> {
         )
     };
     if rc != 0 || len < 4 {
-        return Vec::new();
+        return Default::default();
     }
     buf.truncate(len);
     let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]).max(0) as usize;
     let rest = &buf[4..];
     // Skip the exec path and the NUL padding after it.
     let Some(path_end) = rest.iter().position(|&b| b == 0) else {
-        return Vec::new();
+        return Default::default();
     };
     let Some(args_start) = rest[path_end..].iter().position(|&b| b != 0) else {
-        return Vec::new();
+        return Default::default();
     };
-    rest[path_end + args_start..]
-        .split(|&b| b == 0)
+    let mut strings = rest[path_end + args_start..].split(|&b| b == 0);
+    let args = strings
+        .by_ref()
         .take(argc)
         .map(|a| String::from_utf8_lossy(a).into_owned())
-        .collect()
+        .collect();
+    let mut env = BTreeMap::new();
+    for entry in strings.take_while(|e| !e.is_empty()) {
+        let entry = String::from_utf8_lossy(entry);
+        if let Some((key, value)) = entry.split_once('=') {
+            if crate::origin::ENV_KEYS.contains(&key) {
+                env.insert(key.to_string(), value.to_string());
+            }
+        }
+    }
+    (args, env)
 }
 
 impl ProcessSource for MacSource {
@@ -371,12 +413,14 @@ impl ProcessSource for MacSource {
                         long
                     }
                 };
+                let (cmd, launch_env) = command_line(cpid);
                 Some(ProcessInfo {
                     pid,
                     parent_pid: Some(bsd.pbi_ppid),
                     name,
                     exe: exe_path(cpid),
-                    cmd: command_line(cpid),
+                    cmd,
+                    launch_env,
                     cwd: cwd(cpid),
                     memory_bytes: resident_memory(cpid),
                     start_time: Some(bsd.pbi_start_tvsec),
@@ -405,6 +449,71 @@ impl ProcessSource for MacSource {
                 })
             }
         }
+    }
+
+    fn inbound_connections(&self, pid: u32, ports: &[u16]) -> Option<u32> {
+        let cpid = pid as c_int;
+        let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(256);
+        if !list_fds(cpid, &mut fds) {
+            return None;
+        }
+        let mut count = 0;
+        for fd in fds.iter() {
+            if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
+                continue;
+            }
+            let Some(info) = socket_info(cpid, fd.proc_fd) else {
+                continue;
+            };
+            if let Some((TSI_S_ESTABLISHED, port, _)) = tcp_socket(&info) {
+                if ports.contains(&port) {
+                    count += 1;
+                }
+            }
+        }
+        Some(count)
+    }
+
+    fn process_table(&self) -> Vec<ProcessBrief> {
+        all_pids()
+            .into_iter()
+            .filter_map(|pid| {
+                let bsd = bsd_info(pid).ok()?;
+                let long = c_chars_to_string(&bsd.pbi_name);
+                Some(ProcessBrief {
+                    pid: pid as u32,
+                    parent_pid: Some(bsd.pbi_ppid),
+                    name: if long.is_empty() {
+                        c_chars_to_string(&bsd.pbi_comm)
+                    } else {
+                        long
+                    },
+                    start_time: Some(bsd.pbi_start_tvsec),
+                    owned_by_current_user: bsd.pbi_uid == self.uid,
+                })
+            })
+            .collect()
+    }
+
+    fn ancestor(&self, pid: u32) -> Option<Ancestor> {
+        let cpid = pid as c_int;
+        if let Ok(bsd) = bsd_info(cpid) {
+            return Some(Ancestor {
+                pid,
+                parent_pid: Some(bsd.pbi_ppid),
+                name: c_chars_to_string(&bsd.pbi_comm),
+                exe: exe_path(cpid),
+                start_time: Some(bsd.pbi_start_tvsec),
+            });
+        }
+        let short = short_info(cpid)?;
+        Some(Ancestor {
+            pid,
+            parent_pid: Some(short.pbsi_ppid),
+            name: c_chars_to_string(&short.pbsi_comm),
+            exe: exe_path(cpid),
+            start_time: None,
+        })
     }
 
     fn is_alive(&self, pid: u32) -> bool {

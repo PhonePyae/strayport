@@ -75,10 +75,97 @@ jobs:
           name: strayport-windows-${{ matrix.arch }}
           path: dist/strayport-windows-${{ matrix.arch }}.zip
 
+  desktop-macos:
+    name: Desktop macOS universal
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      # With the TAURI_SIGNING_PRIVATE_KEY secret, also build the signed
+      # update bundle that installed apps download ("Restart to update").
+      - name: Build
+        working-directory: apps/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          npm ci
+          extra=()
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            extra=(--config src-tauri/tauri.updater.conf.json)
+          else
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not set; installed apps won't be offered this update."
+          fi
+          npx tauri build --target universal-apple-darwin --bundles app,dmg "${extra[@]}"
+      - name: Package
+        run: |
+          mkdir -p dist
+          b=apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle
+          cp $b/dmg/*.dmg dist/Strayport-macos-universal.dmg
+          if [ -f $b/macos/Strayport.app.tar.gz.sig ]; then
+            cp $b/macos/Strayport.app.tar.gz dist/Strayport-macos-universal.app.tar.gz
+            cp $b/macos/Strayport.app.tar.gz.sig dist/Strayport-macos-universal.app.tar.gz.sig
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos
+          path: dist/Strayport-macos-universal*
+
+  desktop-windows:
+    name: Desktop Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        working-directory: apps/desktop
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          npm ci
+          extra=()
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            extra=(--config src-tauri/tauri.updater.conf.json)
+          else
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not set; installed apps won't be offered this update."
+          fi
+          npx tauri build --bundles msi,nsis "${extra[@]}"
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $b = "apps/desktop/src-tauri/target/release/bundle"
+          $msi = (Get-ChildItem "$b/msi/*.msi")[0]
+          $nsis = (Get-ChildItem "$b/nsis/*-setup.exe")[0]
+          Copy-Item $msi dist/Strayport-windows-x64.msi
+          Copy-Item $nsis dist/Strayport-windows-x64-setup.exe
+          if (Test-Path "$($msi.FullName).sig") {
+            Copy-Item "$($msi.FullName).sig" dist/Strayport-windows-x64.msi.sig
+            Copy-Item "$($nsis.FullName).sig" dist/Strayport-windows-x64-setup.exe.sig
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows
+          path: dist/Strayport-windows-x64*
+
   publish:
     name: Publish release
     if: github.event_name == 'release'
-    needs: [macos, windows]
+    needs: [macos, windows, desktop-macos, desktop-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -88,9 +175,39 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      # latest.json tells installed desktop apps about this release. Its
+      # signatures are checked against the public key in tauri.conf.json.
+      - name: Updater manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f dist/Strayport-macos-universal.app.tar.gz.sig ] || [ ! -f dist/Strayport-windows-x64-setup.exe.sig ]; then
+            echo "::warning::No updater signatures; skipping latest.json."
+            exit 0
+          fi
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
+          notes=$(gh release view "$GITHUB_REF_NAME" --json body -q .body || true)
+          jq -n \
+            --arg version "${GITHUB_REF_NAME#v}" \
+            --arg notes "$notes" \
+            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg mac_url "$base/Strayport-macos-universal.app.tar.gz" \
+            --arg mac_sig "$(cat dist/Strayport-macos-universal.app.tar.gz.sig)" \
+            --arg nsis_url "$base/Strayport-windows-x64-setup.exe" \
+            --arg nsis_sig "$(cat dist/Strayport-windows-x64-setup.exe.sig)" \
+            --arg msi_url "$base/Strayport-windows-x64.msi" \
+            --arg msi_sig "$(cat dist/Strayport-windows-x64.msi.sig)" \
+            '{version: $version, notes: $notes, pub_date: $date, platforms: {
+                "darwin-aarch64": {url: $mac_url, signature: $mac_sig},
+                "darwin-x86_64": {url: $mac_url, signature: $mac_sig},
+                "windows-x86_64": {url: $nsis_url, signature: $nsis_sig},
+                "windows-x86_64-nsis": {url: $nsis_url, signature: $nsis_sig},
+                "windows-x86_64-msi": {url: $msi_url, signature: $msi_sig}
+              }}' > dist/latest.json
+          jq '.platforms | keys' dist/latest.json
       - name: Checksums
         working-directory: dist
-        run: sha256sum strayport-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+        run: sha256sum strayport-* Strayport-* > SHA256SUMS.txt && cat SHA256SUMS.txt
       - name: Upload to release
         env:
           GH_TOKEN: ${{ github.token }}

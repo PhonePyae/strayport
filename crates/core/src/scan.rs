@@ -3,7 +3,8 @@
 use crate::config::Config;
 use crate::display::now_secs;
 use crate::error::Result;
-use crate::model::{Listener, ProcessInfo, Scan};
+use crate::model::{Listener, ProcessInfo, ProtectionLevel, Scan};
+use crate::origin::OriginFinder;
 use crate::project::ProjectDetector;
 use crate::protect::ProtectList;
 use crate::sys::{NativeSource, ProcessSource};
@@ -60,6 +61,7 @@ impl<S: ProcessSource> Scanner<S> {
         }
 
         let mut processes: HashMap<u32, Option<ProcessInfo>> = HashMap::new();
+        let mut origins = OriginFinder::default();
         let mut listeners = Vec::with_capacity(by_port.len());
         for (port, (addresses, pids)) in by_port {
             let procs: Vec<ProcessInfo> = pids
@@ -80,12 +82,20 @@ impl<S: ProcessSource> Scanner<S> {
                 .filter(|p| p.accessible)
                 .find_map(|p| self.projects.detect(p));
             let protection = self.protect.check(port, &procs);
+            let os_service = protection
+                .as_ref()
+                .is_some_and(|p| p.level == ProtectionLevel::Os);
+            let origin = procs
+                .first()
+                .filter(|p| p.accessible && p.owned_by_current_user && !os_service)
+                .and_then(|p| origins.find(&self.source, self.protect.os(), p));
             listeners.push(Listener {
                 port,
                 addresses: addresses.into_iter().collect(),
                 processes: procs,
                 project,
                 protection,
+                origin,
             });
         }
 
@@ -100,7 +110,7 @@ impl<S: ProcessSource> Scanner<S> {
 #[cfg(test)]
 pub(crate) mod fake {
     use crate::error::Result;
-    use crate::model::{ProcessInfo, RawSocket};
+    use crate::model::{ProcessBrief, ProcessInfo, RawSocket};
     use crate::sys::{ProcessSource, Signal, SignalOutcome};
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -114,6 +124,10 @@ pub(crate) mod fake {
         pub stubborn: Vec<u32>,
         pub signals: RefCell<Vec<(u32, Signal)>>,
         pub elevated: bool,
+        /// Inbound connection counts per PID (default 0).
+        pub inbound: RefCell<HashMap<u32, u32>>,
+        /// Extra processes that own no sockets (parents, children).
+        pub others: RefCell<HashMap<u32, ProcessInfo>>,
     }
 
     impl FakeSource {
@@ -132,21 +146,40 @@ pub(crate) mod fake {
             Ok(self.sockets.borrow().clone())
         }
         fn process_info(&self, pid: u32) -> Option<ProcessInfo> {
-            self.processes.borrow().get(&pid).cloned()
+            let found = self.processes.borrow().get(&pid).cloned();
+            found.or_else(|| self.others.borrow().get(&pid).cloned())
         }
         fn is_alive(&self, pid: u32) -> bool {
-            self.processes.borrow().contains_key(&pid)
+            self.processes.borrow().contains_key(&pid) || self.others.borrow().contains_key(&pid)
+        }
+        fn inbound_connections(&self, pid: u32, _ports: &[u16]) -> Option<u32> {
+            Some(self.inbound.borrow().get(&pid).copied().unwrap_or(0))
+        }
+        fn process_table(&self) -> Vec<ProcessBrief> {
+            let all = self.processes.borrow();
+            let others = self.others.borrow();
+            all.values()
+                .chain(others.values())
+                .map(|p| ProcessBrief {
+                    pid: p.pid,
+                    parent_pid: p.parent_pid,
+                    name: p.name.clone(),
+                    start_time: p.start_time,
+                    owned_by_current_user: p.owned_by_current_user,
+                })
+                .collect()
         }
         fn is_elevated(&self) -> bool {
             self.elevated
         }
         fn signal(&self, pid: u32, signal: Signal) -> SignalOutcome {
             self.signals.borrow_mut().push((pid, signal));
-            if !self.processes.borrow().contains_key(&pid) {
+            if !self.is_alive(pid) {
                 return SignalOutcome::NotFound;
             }
             if signal == Signal::Force || !self.stubborn.contains(&pid) {
                 self.processes.borrow_mut().remove(&pid);
+                self.others.borrow_mut().remove(&pid);
                 self.sockets.borrow_mut().retain(|s| s.pid != pid);
             }
             SignalOutcome::Sent
@@ -223,7 +256,7 @@ mod tests {
         assert!(by_port(445).is_system());
         assert_eq!(
             by_port(445).protection.as_ref().unwrap().level,
-            ProtectionLevel::System
+            ProtectionLevel::Os
         );
         assert!(by_port(3001).is_system());
         assert!(!by_port(3000).is_system());

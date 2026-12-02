@@ -8,9 +8,12 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::io::{BufRead, IsTerminal, Write};
 use std::time::{Duration, Instant};
-use strayport_core::kill::{self, KillOutcome};
+use strayport_core::display::{now_secs, parse_duration};
+use strayport_core::kill::{self, KillOutcome, KillPlan, Role};
+use strayport_core::protect::Os;
+use strayport_core::stale::StaleTracker;
 use strayport_core::sys::ProcessSource;
-use strayport_core::{Config, Scan, Scanner};
+use strayport_core::{update, Config, Scan, Scanner};
 
 use output::Style;
 
@@ -47,7 +50,8 @@ enum Command {
     Kill {
         #[arg(required = true)]
         ports: Vec<u16>,
-        /// Allow protected system processes (you will still type the port to confirm)
+        /// Allow processes protected in config (you will still type the port to
+        /// confirm). macOS and Windows services are never stopped
         #[arg(long)]
         force: bool,
         /// Don't ask for confirmation (protected processes still need the typed port)
@@ -56,6 +60,31 @@ enum Command {
         /// Show what would be stopped, then exit
         #[arg(long)]
         dry_run: bool,
+        /// Also stop child processes and the launcher that started it (npm run dev, nodemon…)
+        #[arg(long)]
+        tree: bool,
+    },
+    /// Find dev servers you forgot about: orphaned, or idle for a long time
+    Stale {
+        /// Stop them (with their process trees) after confirming
+        #[arg(long)]
+        kill: bool,
+        /// Idle threshold, e.g. 2h, 90m, 1d (default from config, else 2h)
+        #[arg(long, value_name = "DURATION")]
+        older_than: Option<String>,
+        #[arg(long)]
+        json: bool,
+        /// Don't ask for confirmation when used with --kill
+        #[arg(short, long)]
+        yes: bool,
+        /// With --kill: show what would be stopped, then exit
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show this version and check GitHub for a newer release
+    Update {
+        #[arg(long)]
+        json: bool,
     },
     /// Time scans, for reproducible benchmark numbers
     Bench {
@@ -63,6 +92,39 @@ enum Command {
         #[arg(long, default_value_t = 200)]
         runs: usize,
     },
+}
+
+fn cmd_update(json: bool) -> Result<()> {
+    let latest = update::latest(true);
+    if json {
+        let info = serde_json::json!({
+            "current": update::CURRENT,
+            "latest": latest,
+            "update_available": latest.as_deref().is_some_and(|l| update::is_newer(l, update::CURRENT)),
+        });
+        println!("{}", serde_json::to_string_pretty(&info)?);
+        return Ok(());
+    }
+    let style = Style::detect();
+    println!("Strayport {}", update::CURRENT);
+    match latest {
+        None => println!(
+            "{}",
+            style.dim(&format!(
+                "Couldn't reach GitHub to check for updates. Releases: {}",
+                update::RELEASES_URL
+            ))
+        ),
+        Some(l) if update::is_newer(&l, update::CURRENT) => {
+            let exe = std::env::current_exe()
+                .ok()
+                .map(|e| std::fs::canonicalize(&e).unwrap_or(e));
+            println!("{}", style.yellow(&format!("Version {l} is available.")));
+            println!("Update: {}", update::how_to_update(exe.as_deref()));
+        }
+        Some(_) => println!("{}", style.green("You're on the latest version.")),
+    }
+    Ok(())
 }
 
 fn main() {
@@ -84,7 +146,26 @@ fn run() -> Result<()> {
             force,
             yes,
             dry_run,
-        }) => cmd_kill(&config, &ports, force, yes, dry_run),
+            tree,
+        }) => cmd_kill(&config, &ports, force, KillFlags { yes, dry_run, tree }),
+        Some(Command::Stale {
+            kill,
+            older_than,
+            json,
+            yes,
+            dry_run,
+        }) => cmd_stale(
+            &config,
+            kill,
+            older_than.as_deref(),
+            json,
+            KillFlags {
+                yes,
+                dry_run,
+                tree: true,
+            },
+        ),
+        Some(Command::Update { json }) => cmd_update(json),
         Some(Command::Bench { runs }) => cmd_bench(&config, runs),
     }
 }
@@ -133,18 +214,86 @@ fn prompt(question: &str) -> Result<String> {
     Ok(line.trim().to_string())
 }
 
-fn cmd_kill(config: &Config, ports: &[u16], force: bool, yes: bool, dry_run: bool) -> Result<()> {
-    let style = Style::detect();
+#[derive(Clone, Copy)]
+struct KillFlags {
+    yes: bool,
+    dry_run: bool,
+    tree: bool,
+}
+
+fn cmd_kill(config: &Config, ports: &[u16], force: bool, flags: KillFlags) -> Result<()> {
     let scanner = Scanner::new(config);
     let scan = scanner.scan()?;
     let plan = kill::plan(&scan, ports, force, scanner.source().is_elevated());
+    run_plan(config, &scanner, plan, flags)
+}
 
+fn cmd_stale(
+    config: &Config,
+    do_kill: bool,
+    older_than: Option<&str>,
+    json: bool,
+    flags: KillFlags,
+) -> Result<()> {
+    let older = match older_than {
+        Some(text) => parse_duration(text)
+            .with_context(|| format!("--older-than {text:?} is not a duration like 2h or 90m"))?,
+        None => config.stale.older_than_secs(),
+    };
+    let scanner = Scanner::new(config);
+    let scan = demo::filter(scanner.scan()?);
+    // The idle check needs more than one look; sample for about 2 seconds.
+    let mut tracker = StaleTracker::new();
+    for i in 0..STALE_SAMPLES {
+        if i > 0 {
+            std::thread::sleep(STALE_SAMPLE_GAP);
+        }
+        tracker.sample(scanner.source(), &scan);
+    }
+    let report = tracker.evaluate(scanner.source(), &scan, older, Os::current(), now_secs());
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !do_kill {
+            return Ok(());
+        }
+    } else {
+        let check = STALE_SAMPLE_GAP.as_secs_f64() * (STALE_SAMPLES - 1) as f64;
+        output::print_stale(&report, older, check.round() as u64, &Style::detect());
+    }
+    if !do_kill || report.servers.is_empty() {
+        return Ok(());
+    }
+    println!();
+    let plan = kill::plan(
+        &scan,
+        &report.ports(),
+        false,
+        scanner.source().is_elevated(),
+    );
+    run_plan(config, &scanner, plan, flags)
+}
+
+const STALE_SAMPLES: usize = 5;
+const STALE_SAMPLE_GAP: Duration = Duration::from_millis(500);
+
+/// Show the plan, confirm, terminate, then re-scan to check the ports are free.
+fn run_plan(config: &Config, scanner: &Scanner, plan: KillPlan, flags: KillFlags) -> Result<()> {
+    let style = Style::detect();
+    let elevated = scanner.source().is_elevated();
     for r in &plan.refused {
         eprintln!("{} {r}", style.yellow("skip"));
     }
     if plan.targets.is_empty() {
         bail!("nothing to stop");
     }
+    let tree = kill::expand_tree(&plan, scanner.source(), elevated);
+    let extra_launchers: Vec<_> = tree
+        .targets
+        .iter()
+        .filter(|t| t.role == Role::Launcher)
+        .collect();
+    let plan = if flags.tree { tree.clone() } else { plan };
 
     let verb = if cfg!(target_os = "windows") {
         "terminate"
@@ -153,25 +302,45 @@ fn cmd_kill(config: &Config, ports: &[u16], force: bool, yes: bool, dry_run: boo
     };
     println!("{}", style.bold(&format!("Will {verb}:")));
     for t in &plan.targets {
-        let ports = t
-            .ports
-            .iter()
-            .map(|p| format!(":{p}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let project = t
-            .project
-            .as_ref()
-            .map(|p| format!(" · {p}"))
-            .unwrap_or_default();
-        let warn = if t.needs_typed_confirmation {
-            style.yellow(" (protected)")
-        } else {
-            String::new()
-        };
-        println!("  {ports}  {} (pid {}){project}{warn}", t.name, t.pid);
+        let what = format!("{} (pid {})", t.name, t.pid);
+        match t.role {
+            Role::Listener => {
+                let ports = t
+                    .ports
+                    .iter()
+                    .map(|p| format!(":{p}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let project = t
+                    .project
+                    .as_ref()
+                    .map(|p| format!(" · {p}"))
+                    .unwrap_or_default();
+                let warn = if t.needs_typed_confirmation {
+                    style.yellow(" (protected)")
+                } else {
+                    String::new()
+                };
+                println!("  {ports}  {what}{project}{warn}");
+            }
+            Role::Child => println!("  {}", style.dim(&format!("{what} · child process"))),
+            Role::Launcher => println!("  {}", style.dim(&format!("{what} · started it"))),
+        }
     }
-    if dry_run {
+    if !flags.tree && !extra_launchers.is_empty() {
+        let names = extra_launchers
+            .iter()
+            .map(|t| format!("{} (pid {})", t.name, t.pid))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "{}",
+            style.dim(&format!(
+                "note: started by {names}, which may restart it. Add --tree to stop those too."
+            ))
+        );
+    }
+    if flags.dry_run {
         println!("{}", style.dim("dry run: nothing was stopped"));
         return Ok(());
     }
@@ -184,13 +353,13 @@ fn cmd_kill(config: &Config, ports: &[u16], force: bool, yes: bool, dry_run: boo
         }
         for port in typed {
             let answer = prompt(&format!(
-                "Port {port} belongs to a protected system process. Type {port} to confirm: "
+                "Port {port} is protected in your config. Type {port} to confirm: "
             ))?;
             if answer != port.to_string() {
                 bail!("confirmation did not match; nothing was stopped");
             }
         }
-    } else if !yes {
+    } else if !flags.yes {
         if !interactive {
             bail!("refusing to stop processes without confirmation; pass --yes");
         }

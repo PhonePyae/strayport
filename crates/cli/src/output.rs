@@ -1,11 +1,12 @@
 //! Plain-text rendering for `list` and `who`.
 
 use std::io::IsTerminal;
-use std::net::IpAddr;
 use std::path::Path;
+pub use strayport_core::display::address_label;
 use strayport_core::display::{
     display_path, format_bytes, format_duration, home_dir, now_secs, summary,
 };
+use strayport_core::stale::StaleReport;
 use strayport_core::{Listener, ProcessInfo, ProtectionLevel};
 
 pub struct Style {
@@ -41,21 +42,6 @@ impl Style {
     }
     pub fn cyan(&self, s: &str) -> String {
         self.paint("36", s)
-    }
-}
-
-/// `*` for all interfaces, `localhost` for loopback, otherwise the address.
-pub fn address_label(addrs: &[IpAddr]) -> String {
-    if addrs.iter().any(|a| a.is_unspecified()) {
-        "*".into()
-    } else if !addrs.is_empty() && addrs.iter().all(|a| a.is_loopback()) {
-        "localhost".into()
-    } else {
-        addrs
-            .iter()
-            .map(|a| a.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
     }
 }
 
@@ -189,7 +175,7 @@ pub fn print_list(listeners: &[&Listener], hidden: usize, duration_us: u64, styl
             let system = l
                 .protection
                 .as_ref()
-                .is_some_and(|p| p.level == ProtectionLevel::System);
+                .is_some_and(|p| matches!(p.level, ProtectionLevel::Os | ProtectionLevel::System));
             let cells: Vec<String> = r
                 .iter()
                 .enumerate()
@@ -235,6 +221,76 @@ pub fn print_list(listeners: &[&Listener], hidden: usize, duration_us: u64, styl
     println!("{}", style.dim(&footer));
 }
 
+pub fn print_stale(report: &StaleReport, older_than: u64, check_secs: u64, style: &Style) {
+    let home = home_dir();
+    let now = now_secs();
+    if report.servers.is_empty() {
+        println!("No forgotten servers.");
+    } else {
+        println!(
+            "{}",
+            style.bold(&format!(
+                "Forgotten servers ({}) · {}",
+                report.servers.len(),
+                format_bytes(report.memory_bytes)
+            ))
+        );
+        let rows: Vec<[String; 7]> = report
+            .servers
+            .iter()
+            .map(|s| {
+                let l = &s.listener;
+                let p = l.primary();
+                [
+                    format!(":{}", l.port),
+                    project_label(l),
+                    s.reasons
+                        .iter()
+                        .map(|r| r.label())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    l.memory_bytes().map(format_bytes).unwrap_or_default(),
+                    p.and_then(|p| p.start_time)
+                        .map(|t| format!("up {}", format_duration(now.saturating_sub(t))))
+                        .unwrap_or_default(),
+                    l.origin
+                        .as_ref()
+                        .map(|o| format!("from {}", o.label()))
+                        .unwrap_or_default(),
+                    path_label(l, home.as_deref()),
+                ]
+            })
+            .collect();
+        let mut widths = [0usize; 7];
+        for r in &rows {
+            for (i, c) in r.iter().enumerate() {
+                widths[i] = widths[i].max(c.chars().count());
+            }
+        }
+        for r in rows {
+            let cell = |i: usize| format!("{:<w$}", r[i], w = widths[i]);
+            println!(
+                "  {}  {}  {}  {}  {}  {}  {}",
+                style.bold(&cell(0)),
+                style.cyan(&cell(1)),
+                style.yellow(&cell(2)),
+                cell(3),
+                cell(4),
+                cell(5),
+                style.dim(&r[6])
+            );
+        }
+    }
+    println!(
+        "{}",
+        style.dim(&format!(
+            "Orphaned: the terminal or tool that started it is gone. Idle: up more than {} with no client connected during a {}-second check.",
+            format_duration(older_than),
+            check_secs
+        ))
+    );
+}
+
 fn owner_label(p: &ProcessInfo) -> &'static str {
     if !p.accessible {
         "(system)"
@@ -264,10 +320,14 @@ pub fn print_who(l: &Listener, style: &Style) {
     );
     if let Some(p) = &l.protection {
         let level = match p.level {
+            ProtectionLevel::Os => "system service, never stopped",
             ProtectionLevel::System => "protected",
             ProtectionLevel::StaleOnly => "never stale",
         };
         row("Protected", style.yellow(&format!("{level}: {}", p.reason)));
+    }
+    if let Some(origin) = &l.origin {
+        row("From", origin.label());
     }
     for p in &l.processes {
         println!();

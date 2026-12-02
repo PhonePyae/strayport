@@ -2,7 +2,7 @@
 //! under this module. The rest of the crate only sees [`ProcessSource`].
 
 use crate::error::Result;
-use crate::model::{ProcessInfo, RawSocket};
+use crate::model::{Ancestor, ProcessBrief, ProcessInfo, RawSocket};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -47,6 +47,27 @@ pub trait ProcessSource {
 
     /// Send a termination request.
     fn signal(&self, pid: u32, signal: Signal) -> SignalOutcome;
+
+    /// Established TCP connections *into* this process: local port is one of
+    /// `ports` (its listening ports). Outgoing connections, such as a dev
+    /// server's database pool, don't count. `None` when it can't be read.
+    fn inbound_connections(&self, pid: u32, ports: &[u16]) -> Option<u32>;
+
+    /// Every process with its parent, for orphan checks and process trees.
+    /// Cheap fields only; use [`ProcessSource::process_info`] for details.
+    fn process_table(&self) -> Vec<ProcessBrief>;
+
+    /// Parent, name and executable of one process: a cheap step up the
+    /// parent chain when looking for the app that started a server.
+    fn ancestor(&self, pid: u32) -> Option<Ancestor> {
+        self.process_info(pid).map(|p| Ancestor {
+            pid: p.pid,
+            parent_pid: p.parent_pid,
+            name: p.name,
+            exe: p.exe,
+            start_time: p.start_time,
+        })
+    }
 }
 
 /// The real OS-backed source for the current platform.

@@ -74,6 +74,7 @@ fn kills_a_listening_child_and_frees_the_port() {
             "--test-threads=1",
         ])
         .env(HELPER_ENV, "1")
+        .env("TERM_PROGRAM", "iTerm.app")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -112,6 +113,19 @@ fn kills_a_listening_child_and_frees_the_port() {
         .find(|l| l.port == port)
         .expect("child's port not found");
     assert_eq!(l.primary().unwrap().pid, child_pid);
+    // The launch environment is read from the other process, so the app that
+    // started it can be named even after that app has gone.
+    assert_eq!(
+        l.primary()
+            .unwrap()
+            .launch_env
+            .get("TERM_PROGRAM")
+            .map(String::as_str),
+        Some("iTerm.app"),
+        "{:?}",
+        l.primary().unwrap().launch_env
+    );
+    assert!(l.origin.is_some(), "no origin for the helper");
 
     let plan = kill::plan(&scan, &[port], false, false);
     assert_eq!(plan.targets.len(), 1, "refused: {:?}", plan.refused);
@@ -127,4 +141,46 @@ fn kills_a_listening_child_and_frees_the_port() {
     let after = scanner.scan().unwrap();
     assert!(kill::still_listening(&after, &[port]).is_empty());
     reaper.join().unwrap().unwrap();
+}
+
+#[test]
+fn counts_inbound_connections_only() {
+    use strayport_core::sys::{NativeSource, ProcessSource};
+    let source = NativeSource::new();
+    let me = std::process::id();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    assert_eq!(source.inbound_connections(me, &[port]), Some(0));
+
+    // A client connects: one inbound connection on `port`. (The client side
+    // of the same connection is outbound and must not be counted.)
+    let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let (accepted, _) = server.accept().unwrap();
+    let mut seen = None;
+    for _ in 0..20 {
+        seen = source.inbound_connections(me, &[port]);
+        if seen == Some(1) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(seen, Some(1));
+    drop(client);
+    drop(accepted);
+}
+
+#[test]
+fn process_table_includes_us_and_our_parent() {
+    use strayport_core::sys::{NativeSource, ProcessSource};
+    let table = NativeSource::new().process_table();
+    let me = table
+        .iter()
+        .find(|p| p.pid == std::process::id())
+        .expect("own process missing from table");
+    assert!(me.owned_by_current_user);
+    let parent = me.parent_pid.expect("no parent pid");
+    assert!(
+        table.iter().any(|p| p.pid == parent),
+        "parent {parent} missing"
+    );
 }

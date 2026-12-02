@@ -3,7 +3,8 @@
 
 use super::{ProcessSource, Signal, SignalOutcome};
 use crate::error::{Error, Result};
-use crate::model::{ProcessInfo, RawSocket};
+use crate::model::{Ancestor, ProcessBrief, ProcessInfo, RawSocket};
+use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
@@ -13,7 +14,8 @@ use windows_sys::Win32::Foundation::{
     STILL_ACTIVE,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_ESTAB,
+    TCP_TABLE_CLASS, TCP_TABLE_OWNER_PID_CONNECTIONS, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::Security::{
@@ -55,7 +57,7 @@ impl WindowsSource {
 
 /// Call `GetExtendedTcpTable` for one address family, growing the buffer
 /// until it fits. Returned as `u64`s so the table is suitably aligned.
-fn tcp_table(family: u16) -> Result<Vec<u64>> {
+fn tcp_table(family: u16, class: TCP_TABLE_CLASS) -> Result<Vec<u64>> {
     let mut size: u32 = 0;
     // SAFETY: a null table pointer with size 0 asks only for the size needed.
     unsafe {
@@ -64,7 +66,7 @@ fn tcp_table(family: u16) -> Result<Vec<u64>> {
             &mut size,
             0,
             u32::from(family),
-            TCP_TABLE_OWNER_PID_LISTENER,
+            class,
             0,
         )
     };
@@ -78,7 +80,7 @@ fn tcp_table(family: u16) -> Result<Vec<u64>> {
                 &mut buf_size,
                 0,
                 u32::from(family),
-                TCP_TABLE_OWNER_PID_LISTENER,
+                class,
                 0,
             )
         };
@@ -138,7 +140,7 @@ impl ProcessSource for WindowsSource {
     fn listening_sockets(&self) -> Result<Vec<RawSocket>> {
         let mut out = Vec::new();
 
-        let v4 = tcp_table(AF_INET)?;
+        let v4 = tcp_table(AF_INET, TCP_TABLE_OWNER_PID_LISTENER)?;
         for row in rows::<MIB_TCPROW_OWNER_PID>(&v4) {
             // dwLocalAddr holds the address bytes in network order.
             let addr = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
@@ -149,7 +151,7 @@ impl ProcessSource for WindowsSource {
             });
         }
 
-        let v6 = tcp_table(AF_INET6)?;
+        let v6 = tcp_table(AF_INET6, TCP_TABLE_OWNER_PID_LISTENER)?;
         for row in rows::<MIB_TCP6ROW_OWNER_PID>(&v6) {
             out.push(RawSocket {
                 port: port_from(row.dwLocalPort),
@@ -177,9 +179,23 @@ impl ProcessSource for WindowsSource {
                 .with_exe(UpdateKind::Always)
                 .with_cmd(UpdateKind::Always)
                 .with_cwd(UpdateKind::Always)
+                .with_environ(UpdateKind::Always)
                 .with_user(UpdateKind::Always),
         );
         let p = system.process(spid)?;
+        let launch_env: BTreeMap<String, String> = p
+            .environ()
+            .iter()
+            .filter_map(|e| {
+                let e = e.to_string_lossy();
+                let (key, value) = e.split_once('=')?;
+                // Windows environment keys are case-insensitive.
+                let key = crate::origin::ENV_KEYS
+                    .iter()
+                    .find(|k| k.eq_ignore_ascii_case(key))?;
+                Some((key.to_string(), value.to_string()))
+            })
+            .collect();
         let user = p.user_id();
         let accessible = p.exe().is_some() || user.is_some();
         Some(ProcessInfo {
@@ -201,7 +217,78 @@ impl ProcessSource for WindowsSource {
             owned_by_current_user: matches!((user, &self.current_user), (Some(a), Some(b)) if a == b),
             accessible,
             has_tty: None,
+            launch_env,
         })
+    }
+
+    fn ancestor(&self, pid: u32) -> Option<Ancestor> {
+        if pid == 0 || pid == 4 {
+            return None;
+        }
+        let mut system = self.system.lock().ok()?;
+        let spid = Pid::from_u32(pid);
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[spid]),
+            true,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+        );
+        let p = system.process(spid)?;
+        Some(Ancestor {
+            pid,
+            parent_pid: p.parent().map(|pp| pp.as_u32()),
+            name: p.name().to_string_lossy().into_owned(),
+            exe: p.exe().map(|e| e.to_path_buf()),
+            start_time: Some(p.start_time()).filter(|&t| t > 0),
+        })
+    }
+
+    fn inbound_connections(&self, pid: u32, ports: &[u16]) -> Option<u32> {
+        let established = MIB_TCP_STATE_ESTAB as u32;
+        let mut count = 0;
+        let v4 = tcp_table(AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS).ok()?;
+        for row in rows::<MIB_TCPROW_OWNER_PID>(&v4) {
+            if row.dwOwningPid == pid
+                && row.dwState == established
+                && ports.contains(&port_from(row.dwLocalPort))
+            {
+                count += 1;
+            }
+        }
+        let v6 = tcp_table(AF_INET6, TCP_TABLE_OWNER_PID_CONNECTIONS).ok()?;
+        for row in rows::<MIB_TCP6ROW_OWNER_PID>(&v6) {
+            if row.dwOwningPid == pid
+                && row.dwState == established
+                && ports.contains(&port_from(row.dwLocalPort))
+            {
+                count += 1;
+            }
+        }
+        Some(count)
+    }
+
+    fn process_table(&self) -> Vec<ProcessBrief> {
+        let Ok(mut system) = self.system.lock() else {
+            return Vec::new();
+        };
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_user(UpdateKind::OnlyIfNotSet),
+        );
+        system
+            .processes()
+            .values()
+            .map(|p| ProcessBrief {
+                pid: p.pid().as_u32(),
+                parent_pid: p.parent().map(|pp| pp.as_u32()),
+                name: p.name().to_string_lossy().into_owned(),
+                start_time: Some(p.start_time()).filter(|&t| t > 0),
+                owned_by_current_user: matches!(
+                    (p.user_id(), &self.current_user),
+                    (Some(a), Some(b)) if a == b
+                ),
+            })
+            .collect()
     }
 
     fn is_alive(&self, pid: u32) -> bool {

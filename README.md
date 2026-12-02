@@ -87,7 +87,11 @@ Needs Rust 1.88 or newer. Every release, with checksums, is on the [releases pag
 | `strayport list` | Listening ports and their projects. Add `--all` for system services, `--json` for scripts |
 | `strayport who 3000` | Everything about one port: command, folder, memory, uptime |
 | `strayport kill 3000 5173` | Stop what's on those ports, then check they're free |
+| `strayport kill 3000 --tree` | Also stop child processes and whatever started it, like `npm run dev` |
 | `strayport kill 3000 --dry-run` | Show what would be stopped |
+| `strayport stale` | Find dev servers you forgot about |
+| `strayport stale --kill` | Stop them, launcher and all |
+| `strayport update` | Show your version and check for a newer one |
 | `strayport bench` | Time scans on your machine |
 
 ## Interactive view
@@ -97,19 +101,40 @@ Needs Rust 1.88 or newer. Every release, with checksums, is on the [releases pag
 | Key | |
 | --- | --- |
 | `↑` `↓` or `j` `k` | Move |
-| `x` | Stop the selected server |
+| `x` | Stop the selected server (`t` in the dialog adds its process tree) |
+| `s` | Show only forgotten servers |
+| `C` | Clean up all forgotten servers |
 | `/` | Filter by port, project, process or path |
 | `a` | Show or hide system services |
 | `r` | Refresh now (it also refreshes every 2 seconds) |
 | `q` | Quit |
 
+## Forgotten servers
+
+`strayport stale` lists dev servers that are probably no longer needed, with the memory they hold:
+
+- **Orphaned:** the terminal or tool that started it is gone. Closing a terminal often leaves `npm run dev` and its server running on their own.
+- **Idle:** it has been up longer than 2 hours and no client was connected while Strayport checked.
+
+Only dev servers you own are ever listed: Node, Bun, Deno, Python, Ruby, PHP, Go, .NET, or anything with a detected framework. Databases, Docker and system services never are. The interactive view keeps checking while it's open, so its idle results firm up over time.
+
+Stopping a forgotten server also stops the launcher that started it, so `npm run dev` can't bring it back.
+
+Strayport also tells you where each server came from: `from iTerm2`, `from Claude Code in Zed`, or `from Terminal (window closed)` once the window that started it is gone. It reads this from the server's own environment, so it still works after the terminal has closed.
+
 ## Desktop app
 
-A menu bar app for macOS and a system tray app for Windows are in progress. They're built on the same core as the CLI, so they show the same ports with the same rules.
+<img src=".github/assets/desktop.png" width="640" alt="The Strayport menu bar app in dark and light mode">
+
+A menu bar app for macOS and a system tray app for Windows, built on the same core as the CLI, so it shows the same ports with the same rules. Click the icon to see what's listening, stop a server with two clicks, and clean up forgotten servers in one go. It follows your system's light or dark mode and stays out of the Dock and taskbar.
+
+When a new version is out, the app offers it at the top of the window: click **Update**, then **Restart to update**. Updates are signed and checked before they're installed. Your version is shown at the bottom of the window and in settings.
+
+The `.dmg` (macOS, Apple Silicon and Intel) and the Windows installer come with the next release.
 
 ## Safe by default
 
-- **System services stay put.** launchd, ControlCenter, svchost, System and friends are hidden from the list and can only be stopped with `--force` plus typing the port number.
+- **System services are locked.** Anything that is part of macOS or Windows (launchd, ControlCenter, rapportd, svchost, System, and anything run from `/System`, `/usr/libexec`, `/usr/sbin` or the Windows folder) shows a lock and can't be stopped from Strayport, not even with `--force`. Tools you run yourself from `/usr/bin`, like `ssh` tunnels, stay stoppable.
 - **Other people's processes are off limits** unless you run Strayport with `sudo` or as administrator.
 - **Graceful first.** On macOS, Strayport sends `SIGTERM`, waits 2 seconds, then `SIGKILL`. Windows has no graceful stop for another console app, so it shows exactly what will end before calling `TerminateProcess`.
 - **Port 5000 taken on a Mac?** That's usually AirPlay Receiver. Strayport points it out and tells you where to turn it off.
@@ -120,14 +145,22 @@ Optional. On macOS it lives at `~/.config/strayport/config.toml`, on Windows at 
 
 ```toml
 [protect]
-processes  = ["caddy"]        # treat like a system service
+processes  = ["caddy"]        # stop only with --force plus typing the port
 stale_only = ["meilisearch"]  # can be stopped, never flagged as forgotten
 remove     = ["redis-server"] # drop a built-in rule
 ports      = [8443]           # protect a port, whatever owns it
 
 [kill]
 grace_period_ms = 2000        # macOS: time between SIGTERM and SIGKILL
+
+[stale]
+older_than = "2h"             # how long a server must be idle to count as forgotten
+
+[update]
+check = true                  # look for new releases on GitHub
 ```
+
+The update check asks GitHub for the latest release and sends nothing else. The interactive view checks at most once a day and the desktop app every few hours. `strayport list` and the other commands never go online.
 
 ## Performance
 
@@ -149,7 +182,7 @@ Windows numbers against `netstat -ano` will be added once they're measured.
 | | macOS (Apple Silicon, Intel) | Windows 10/11 (x64, ARM64) |
 | --- | --- | --- |
 | CLI and interactive view | Yes | Yes |
-| Menu bar / tray app | In progress | In progress |
+| Menu bar / tray app | Next release | Next release |
 
 ## Building from source
 

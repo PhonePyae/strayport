@@ -2,12 +2,20 @@
 
 All notable changes to this project are documented here. Versions follow [semver](https://semver.org).
 
-## [Unreleased]
+## [0.3.0] — Unreleased
 
 ### Added
+- `strayport stale [--kill] [--older-than 2h] [--json]`: finds forgotten dev servers, either orphaned (the terminal or launcher that started them is gone) or idle (up past the threshold with no client connections). `--kill` stops them with their launchers.
+- Process-tree kill: `strayport kill --tree` also stops child processes and the launcher that started the server (`npm run dev`, `pnpm`, `yarn`, `nodemon`, `next dev`, …), children first. Without `--tree`, Strayport points out a launcher that could restart the server.
+- TUI: forgotten servers are tagged in the list and summarised in the header; `s` shows only them, `C` cleans them all up, and `t` in the kill dialog toggles the process tree.
+- `[stale] older_than` in `config.toml`.
+- Desktop app (Tauri v2): menu bar on macOS, system tray on Windows. Popover with search, per-port stop (click twice; protected ports need the port typed), forgotten-server cleanup, and a settings panel for the idle threshold that writes the shared `config.toml`. Scans every 2 s while open and every 15 s while hidden. Shipped as a universal `.dmg` and Windows `.msi` / setup `.exe`.
+- "Started from": every server shows the terminal, editor or agent that started it (`iTerm2`, `VS Code`, `Claude Code in Zed`, `Windows Terminal (window closed)`), in `who`, `stale`, the TUI details pane and the desktop app. Found through the parent chain, or through the server's inherited environment (`TERM_PROGRAM`, `__CFBundleIdentifier`, `WT_SESSION`, `CLAUDECODE`) once the window is gone.
+- Version and updates: `strayport update` shows your version and checks GitHub for a newer release, with the right update command for your install (`brew upgrade strayport`, …). The TUI header shows the version and a notice when an update is out (checked at most once a day). The desktop app shows its version, offers new releases in the window and installs them with **Update** → **Restart to update** (Tauri updater, signed with the project's update key). Turn checks off with `[update] check = false` or the checkbox in the app's settings.
 - Homebrew tap: `brew install PhonePyae/tap/strayport` (also installs a `stray` alias). The release workflow updates it on every release.
 
 ### Changed
+- macOS and Windows services are now locked: Strayport never stops them, not even with `--force`, and the desktop app shows a lock instead of a stop button. Besides the named services, anything run from `/System`, `/usr/libexec`, `/usr/sbin`, `/sbin`, `/Library/Apple` or the Windows folder counts. `[protect] processes` from config still work with `--force` plus the typed port. In JSON, these listeners have protection level `"os"` instead of `"system"`.
 - Release workflow builds once per published release and no longer creates releases itself; write the notes on GitHub and the files are attached automatically.
 
 ## [0.1.0] — 2026-12-02

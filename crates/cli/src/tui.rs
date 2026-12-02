@@ -13,9 +13,11 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
 use strayport_core::display::{format_bytes, format_duration, home_dir, now_secs, summary};
-use strayport_core::kill::{self, KillOutcome, KillPlan};
+use strayport_core::kill::{self, KillOutcome, KillPlan, Role};
+use strayport_core::protect::Os;
+use strayport_core::stale::{StaleReason, StaleReport, StaleTracker};
 use strayport_core::sys::ProcessSource;
-use strayport_core::{Config, Listener, ProtectionLevel, Scan, Scanner};
+use strayport_core::{update, Config, Listener, ProtectionLevel, Scan, Scanner};
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
 /// Brand orange from the logo (xterm-256 colour 214, safe on every terminal).
@@ -24,13 +26,17 @@ const ACCENT: Color = Color::Indexed(214);
 enum Cmd {
     Refresh,
     Kill(KillPlan),
+    /// Work out the process tree for a plan (needs OS access).
+    Expand(KillPlan),
 }
 
 enum Msg {
     Ready { elevated: bool },
-    Scan(Scan),
+    Scan(Scan, StaleReport),
+    Expanded(KillPlan),
     Status(String),
     Error(String),
+    Update(update::UpdateInfo),
 }
 
 fn worker(config: Config, cmds: Receiver<Cmd>, msgs: Sender<Msg>) {
@@ -44,10 +50,22 @@ fn worker(config: Config, cmds: Receiver<Cmd>, msgs: Sender<Msg>) {
     {
         return;
     }
-    let send_scan = |msgs: &Sender<Msg>| -> Option<Scan> {
+    // Samples accumulate while the TUI runs, so the idle check gets sturdier
+    // the longer it stays open.
+    let mut tracker = StaleTracker::new();
+    let older_than = config.stale.older_than_secs();
+    let mut send_scan = |msgs: &Sender<Msg>| -> Option<Scan> {
         match scanner.scan().map(crate::demo::filter) {
             Ok(scan) => {
-                let _ = msgs.send(Msg::Scan(scan.clone()));
+                tracker.sample(scanner.source(), &scan);
+                let report = tracker.evaluate(
+                    scanner.source(),
+                    &scan,
+                    older_than,
+                    Os::current(),
+                    now_secs(),
+                );
+                let _ = msgs.send(Msg::Scan(scan.clone(), report));
                 Some(scan)
             }
             Err(e) => {
@@ -61,6 +79,11 @@ fn worker(config: Config, cmds: Receiver<Cmd>, msgs: Sender<Msg>) {
         match cmds.recv_timeout(SCAN_INTERVAL) {
             Ok(Cmd::Refresh) | Err(RecvTimeoutError::Timeout) => {
                 send_scan(&msgs);
+            }
+            Ok(Cmd::Expand(plan)) => {
+                let elevated = scanner.source().is_elevated();
+                let tree = kill::expand_tree(&plan, scanner.source(), elevated);
+                let _ = msgs.send(Msg::Expanded(tree));
             }
             Ok(Cmd::Kill(plan)) => {
                 let results = kill::execute(scanner.source(), &plan, grace);
@@ -111,12 +134,40 @@ fn worker(config: Config, cmds: Receiver<Cmd>, msgs: Sender<Msg>) {
 enum Mode {
     Normal,
     Filter,
-    Confirm { plan: KillPlan, typed: String },
+    Confirm(Confirm),
+}
+
+struct Confirm {
+    title: &'static str,
+    base: KillPlan,
+    /// The same plan widened to the process tree, once the worker replies.
+    tree: Option<KillPlan>,
+    use_tree: bool,
+    typed: String,
+}
+
+impl Confirm {
+    fn plan(&self) -> &KillPlan {
+        match (&self.tree, self.use_tree) {
+            (Some(tree), true) => tree,
+            _ => &self.base,
+        }
+    }
+
+    fn tree_adds_something(&self) -> bool {
+        self.tree
+            .as_ref()
+            .is_some_and(|t| t.targets.len() > self.base.targets.len())
+    }
 }
 
 struct App {
     scan: Option<Scan>,
+    stale: StaleReport,
+    /// Show only forgotten servers.
+    stale_only: bool,
     elevated: bool,
+    update: Option<update::UpdateInfo>,
     show_all: bool,
     filter: String,
     mode: Mode,
@@ -133,9 +184,11 @@ impl App {
         };
         let needle = self.filter.to_lowercase();
         let home = home_dir();
+        let stale_ports = self.stale.ports();
         scan.listeners
             .iter()
             .filter(|l| self.show_all || !l.is_system())
+            .filter(|l| !self.stale_only || stale_ports.contains(&l.port))
             .filter(|l| {
                 if needle.is_empty() {
                     return true;
@@ -192,13 +245,22 @@ impl App {
             .find(|l| l.port == port)
     }
 
-    fn start_kill(&mut self) {
-        let (Some(scan), Some(port)) = (&self.scan, self.selected_port) else {
+    fn stale_reasons(&self, port: u16) -> Option<&[StaleReason]> {
+        self.stale
+            .servers
+            .iter()
+            .find(|s| s.listener.port == port)
+            .map(|s| s.reasons.as_slice())
+    }
+
+    /// Open the confirmation dialog for `ports`. In the TUI, typing the port
+    /// in the dialog is the explicit opt-in that `--force` plus typed
+    /// confirmation gives on the command line.
+    fn start_kill(&mut self, ports: &[u16], title: &'static str, use_tree: bool) {
+        let Some(scan) = &self.scan else {
             return;
         };
-        // In the TUI, typing the port in the dialog is the explicit opt-in
-        // that `--force` + typed confirmation gives on the command line.
-        let plan = kill::plan(scan, &[port], true, self.elevated);
+        let plan = kill::plan(scan, ports, true, self.elevated);
         if plan.targets.is_empty() {
             let why = plan
                 .refused
@@ -208,10 +270,20 @@ impl App {
             self.status = Some((why, true));
             return;
         }
-        self.mode = Mode::Confirm {
-            plan,
+        let _ = self.cmds.send(Cmd::Expand(plan.clone()));
+        self.mode = Mode::Confirm(Confirm {
+            title,
+            base: plan,
+            tree: None,
+            use_tree,
             typed: String::new(),
-        };
+        });
+    }
+
+    fn send_kill(&mut self, plan: KillPlan) {
+        self.status = Some(("Stopping…".into(), false));
+        let _ = self.cmds.send(Cmd::Kill(plan));
+        self.mode = Mode::Normal;
     }
 
     /// Returns `false` to quit.
@@ -245,7 +317,23 @@ impl App {
                 KeyCode::Char('r') => {
                     let _ = self.cmds.send(Cmd::Refresh);
                 }
-                KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => self.start_kill(),
+                KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => {
+                    if let Some(port) = self.selected_port {
+                        self.start_kill(&[port], " Kill ", false);
+                    }
+                }
+                KeyCode::Char('s') => {
+                    self.stale_only = !self.stale_only;
+                    self.sync_selection();
+                }
+                KeyCode::Char('C') => {
+                    if self.stale.servers.is_empty() {
+                        self.status = Some(("No forgotten servers".into(), false));
+                    } else {
+                        let ports = self.stale.ports();
+                        self.start_kill(&ports, " Clean up forgotten servers ", true);
+                    }
+                }
                 _ => {}
             },
             Mode::Filter => {
@@ -263,38 +351,33 @@ impl App {
                 }
                 self.sync_selection();
             }
-            Mode::Confirm { plan, typed } => {
-                let needs_typed = plan.ports_needing_typed_confirmation();
+            Mode::Confirm(c) => {
+                let needs_typed = c.plan().ports_needing_typed_confirmation();
                 match code {
-                    KeyCode::Esc | KeyCode::Char('n') if needs_typed.is_empty() => {
-                        self.mode = Mode::Normal
-                    }
                     KeyCode::Esc => self.mode = Mode::Normal,
+                    KeyCode::Char('n') if needs_typed.is_empty() => self.mode = Mode::Normal,
+                    KeyCode::Char('t') if c.tree_adds_something() => c.use_tree = !c.use_tree,
                     KeyCode::Char('y') | KeyCode::Enter if needs_typed.is_empty() => {
-                        let plan = std::mem::take(plan);
-                        self.status = Some(("Stopping…".into(), false));
-                        let _ = self.cmds.send(Cmd::Kill(plan));
-                        self.mode = Mode::Normal;
+                        let plan = c.plan().clone();
+                        self.send_kill(plan);
                     }
-                    KeyCode::Char(c) if c.is_ascii_digit() && !needs_typed.is_empty() => {
-                        typed.push(c)
+                    KeyCode::Char(ch) if ch.is_ascii_digit() && !needs_typed.is_empty() => {
+                        c.typed.push(ch)
                     }
                     KeyCode::Backspace => {
-                        typed.pop();
+                        c.typed.pop();
                     }
                     KeyCode::Enter => {
-                        let ok = needs_typed.iter().all(|p| *typed == p.to_string());
-                        if ok {
-                            let plan = std::mem::take(plan);
-                            self.status = Some(("Stopping…".into(), false));
-                            let _ = self.cmds.send(Cmd::Kill(plan));
+                        if needs_typed.iter().all(|p| c.typed == p.to_string()) {
+                            let plan = c.plan().clone();
+                            self.send_kill(plan);
                         } else {
                             self.status = Some((
                                 "Confirmation did not match; nothing was stopped".into(),
                                 true,
                             ));
+                            self.mode = Mode::Normal;
                         }
-                        self.mode = Mode::Normal;
                     }
                     _ => {}
                 }
@@ -306,12 +389,30 @@ impl App {
     fn on_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Ready { elevated } => self.elevated = elevated,
-            Msg::Scan(scan) => {
+            Msg::Scan(scan, stale) => {
                 self.scan = Some(scan);
+                self.stale = stale;
+                if self.stale_only && self.stale.servers.is_empty() {
+                    self.stale_only = false;
+                }
                 self.sync_selection();
+            }
+            Msg::Expanded(tree) => {
+                if let Mode::Confirm(c) = &mut self.mode {
+                    let same = tree
+                        .targets
+                        .iter()
+                        .filter(|t| t.role == Role::Listener)
+                        .map(|t| t.pid)
+                        .eq(c.base.targets.iter().map(|t| t.pid));
+                    if same {
+                        c.tree = Some(tree);
+                    }
+                }
             }
             Msg::Status(s) => self.status = Some((s, false)),
             Msg::Error(e) => self.status = Some((e, true)),
+            Msg::Update(info) => self.update = Some(info),
         }
     }
 }
@@ -319,11 +420,23 @@ impl App {
 pub fn run(config: Config) -> Result<()> {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (msg_tx, msg_rx) = mpsc::channel();
+    if config.update.check {
+        // Once a day at most (cached); quietly does nothing when offline.
+        let tx = msg_tx.clone();
+        thread::spawn(move || {
+            if let Some(info) = update::check(false) {
+                let _ = tx.send(Msg::Update(info));
+            }
+        });
+    }
     thread::spawn(move || worker(config, cmd_rx, msg_tx));
 
     let mut app = App {
         scan: None,
+        stale: StaleReport::default(),
+        stale_only: false,
         elevated: false,
+        update: None,
         show_all: false,
         filter: String::new(),
         mode: Mode::Normal,
@@ -368,16 +481,19 @@ fn draw(f: &mut Frame, app: &mut App) {
     draw_table(f, app, body);
     draw_detail(f, app, detail);
     draw_footer(f, app, footer);
-    if let Mode::Confirm { plan, typed } = &app.mode {
-        draw_confirm(f, plan, typed);
+    if let Mode::Confirm(c) = &app.mode {
+        draw_confirm(f, c);
     }
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
-    let mut spans = vec![Span::styled(
-        " Strayport ",
-        Style::new().fg(Color::Black).bg(ACCENT).bold(),
-    )];
+    let mut spans = vec![
+        Span::styled(
+            " Strayport ",
+            Style::new().fg(Color::Black).bg(ACCENT).bold(),
+        ),
+        Span::raw(format!(" v{}", update::CURRENT)).dim(),
+    ];
     match &app.scan {
         Some(scan) => {
             let shown = app.visible().len();
@@ -386,6 +502,17 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             if !app.show_all && hidden > 0 {
                 spans.push(Span::raw(format!(" · {hidden} system hidden")).dim());
             }
+            if !app.stale.servers.is_empty() {
+                spans.push(Span::raw(" · ").dim());
+                spans.push(
+                    Span::raw(format!(
+                        "{} forgotten · {}",
+                        app.stale.servers.len(),
+                        format_bytes(app.stale.memory_bytes)
+                    ))
+                    .fg(ACCENT),
+                );
+            }
             spans.push(
                 Span::raw(format!(
                     " · scan {:.1} ms",
@@ -393,8 +520,14 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
                 ))
                 .dim(),
             );
+            if app.stale_only {
+                spans.push(Span::raw("   showing forgotten only").fg(ACCENT));
+            }
         }
         None => spans.push(Span::raw("  scanning…").dim()),
+    }
+    if let Some(u) = &app.update {
+        spans.push(Span::raw(format!("   ↑ {} available: {}", u.latest, u.how)).fg(ACCENT));
     }
     if matches!(app.mode, Mode::Filter) || !app.filter.is_empty() {
         spans.push(Span::raw("   filter: ").dim());
@@ -415,7 +548,9 @@ fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
         .map(|l| {
             let p = l.primary();
             let style = match &l.protection {
-                Some(pr) if pr.level == ProtectionLevel::System => Style::new().yellow(),
+                Some(pr) if matches!(pr.level, ProtectionLevel::Os | ProtectionLevel::System) => {
+                    Style::new().yellow()
+                }
                 _ if l.is_system() => Style::new().dim(),
                 _ => Style::new(),
             };
@@ -424,7 +559,18 @@ fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
                 Cell::from(address_label(&l.addresses)),
                 Cell::from(pid_label(l)),
                 Cell::from(p.map(|p| p.name.clone()).unwrap_or_default()),
-                Cell::from(project_label(l)).cyan(),
+                Cell::from(Line::from({
+                    let mut parts = vec![Span::raw(project_label(l)).cyan()];
+                    if let Some(reasons) = app.stale_reasons(l.port) {
+                        let tag = reasons
+                            .iter()
+                            .map(|r| r.label())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        parts.push(Span::raw(format!(" {tag}")).fg(ACCENT));
+                    }
+                    parts
+                })),
                 Cell::from(l.memory_bytes().map(format_bytes).unwrap_or_default()),
                 Cell::from(
                     p.and_then(|p| p.start_time)
@@ -493,7 +639,29 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
         Span::raw(summary(l, home.as_deref(), now_secs())),
     ])];
     if let Some(p) = &l.protection {
-        lines.push(Line::from(format!("⚠ {}", p.reason)).yellow());
+        let text = if p.level == ProtectionLevel::Os {
+            format!("🔒 System service, never stopped. {}", p.reason)
+        } else {
+            format!("⚠ {}", p.reason)
+        };
+        lines.push(Line::from(text).yellow());
+    }
+    if let Some(origin) = &l.origin {
+        lines.push(Line::from(vec![
+            Span::raw("Started from ").dim(),
+            Span::raw(origin.label()),
+        ]));
+    }
+    if let Some(reasons) = app.stale_reasons(l.port) {
+        let why = reasons
+            .iter()
+            .map(|r| match r {
+                StaleReason::Orphaned => "the terminal or tool that started it is gone".to_string(),
+                StaleReason::Idle { .. } => "no client has connected for a while".to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        lines.push(Line::from(format!("Forgotten: {why}. Press C to clean up.")).fg(ACCENT));
     }
     for p in &l.processes {
         let cmd = if p.cmd.is_empty() {
@@ -526,7 +694,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 "show all"
             };
             Line::from(format!(
-                " ↑↓ move · x kill · / filter · a {all} · r refresh · q quit"
+                " ↑↓ move · x kill · s forgotten · C clean up · / filter · a {all} · r refresh · q quit"
             ))
             .dim()
         }
@@ -534,27 +702,40 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(line), area);
 }
 
-fn draw_confirm(f: &mut Frame, plan: &KillPlan, typed: &str) {
+fn draw_confirm(f: &mut Frame, c: &Confirm) {
+    let plan = c.plan();
     let needs_typed = plan.ports_needing_typed_confirmation();
     let mut lines: Vec<Line> = vec![Line::from("This will stop:").bold(), Line::raw("")];
     for t in &plan.targets {
-        let ports: Vec<String> = t.ports.iter().map(|p| format!(":{p}")).collect();
-        let project = t
-            .project
-            .as_ref()
-            .map(|p| format!(" · {p}"))
-            .unwrap_or_default();
-        lines.push(Line::from(format!(
-            "  {}  {} (pid {}){project}",
-            ports.join(" "),
-            t.name,
-            t.pid
-        )));
+        let what = format!("{} (pid {})", t.name, t.pid);
+        let line = match t.role {
+            Role::Listener => {
+                let ports: Vec<String> = t.ports.iter().map(|p| format!(":{p}")).collect();
+                let project = t
+                    .project
+                    .as_ref()
+                    .map(|p| format!(" · {p}"))
+                    .unwrap_or_default();
+                Line::from(format!("  {}  {what}{project}", ports.join(" ")))
+            }
+            Role::Child => Line::from(format!("  {what} · child process")).dim(),
+            Role::Launcher => Line::from(format!("  {what} · started it")).dim(),
+        };
+        lines.push(line);
     }
     for r in &plan.refused {
         lines.push(Line::from(format!("  skip: {r}")).dim());
     }
     lines.push(Line::raw(""));
+    if c.tree_adds_something() {
+        let state = if c.use_tree { "on" } else { "off" };
+        lines.push(
+            Line::from(format!(
+                "t  include child processes and the launcher that started it: {state}"
+            ))
+            .fg(ACCENT),
+        );
+    }
     if needs_typed.is_empty() {
         lines.push(Line::from("y / enter to confirm · n / esc to cancel").dim());
     } else {
@@ -569,17 +750,17 @@ fn draw_confirm(f: &mut Frame, plan: &KillPlan, typed: &str) {
             ))
             .yellow(),
         );
-        lines.push(Line::from(format!("> {typed}▏")).bold());
+        lines.push(Line::from(format!("> {}▏", c.typed)).bold());
         lines.push(Line::from("enter to confirm · esc to cancel").dim());
     }
 
     let height = lines.len() as u16 + 2;
-    let area = centered(f.area(), 70, height);
+    let area = centered(f.area(), 76, height);
     f.render_widget(Clear, area);
     f.render_widget(
         Paragraph::new(lines).wrap(Wrap { trim: false }).block(
             Block::bordered()
-                .title(" Kill ")
+                .title(c.title)
                 .border_style(Style::new().red()),
         ),
         area,

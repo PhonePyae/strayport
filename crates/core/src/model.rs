@@ -4,6 +4,7 @@
 //! desktop app's Tauri commands return exactly the same shape.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -38,6 +39,64 @@ pub struct ProcessInfo {
     /// Whether the process has a controlling terminal. `None` when unknown
     /// (always `None` on Windows).
     pub has_tty: Option<bool>,
+    /// Environment variables that tell which app or terminal started the
+    /// process (`TERM_PROGRAM`, `__CFBundleIdentifier`, `CLAUDECODE`, …).
+    /// Only a fixed list of keys is read; see [`crate::origin::ENV_KEYS`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub launch_env: BTreeMap<String, String>,
+}
+
+/// One step up the parent chain, used to find the app that started a process.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ancestor {
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub name: String,
+    pub exe: Option<PathBuf>,
+    /// Seconds since the Unix epoch, to spot reused PIDs.
+    pub start_time: Option<u64>,
+}
+
+/// Which app or terminal started a server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    /// Terminal or editor, e.g. `iTerm2`, `Zed`, `tmux`.
+    pub app: Option<String>,
+    /// Coding agent that ran the command, e.g. `Claude Code`.
+    pub agent: Option<String>,
+    /// `false` when the window or session that started it has been closed
+    /// since (the server outlived it).
+    pub app_running: bool,
+}
+
+impl Origin {
+    /// `Claude Code in Zed`, `iTerm2 (window closed)`, …
+    pub fn label(&self) -> String {
+        let mut s = match (&self.agent, &self.app) {
+            (Some(agent), Some(app)) => format!("{agent} in {app}"),
+            (Some(one), None) | (None, Some(one)) => one.clone(),
+            (None, None) => return String::new(),
+        };
+        if !self.app_running {
+            s.push_str(if self.agent.is_some() {
+                " (session ended)"
+            } else {
+                " (window closed)"
+            });
+        }
+        s
+    }
+}
+
+/// Minimal process record for walking parent/child relationships.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessBrief {
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub name: String,
+    /// Seconds since the Unix epoch.
+    pub start_time: Option<u64>,
+    pub owned_by_current_user: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -104,7 +163,10 @@ pub struct Project {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProtectionLevel {
-    /// OS-critical: never killed without `--force` plus typing the port.
+    /// Part of the operating system (Apple / Windows services). Strayport
+    /// never stops these, not even with `--force`.
+    Os,
+    /// Protected in config: never killed without `--force` plus typing the port.
     System,
     /// Databases, Docker and similar: killable on request, never marked stale.
     StaleOnly,
@@ -130,6 +192,9 @@ pub struct Listener {
     pub processes: Vec<ProcessInfo>,
     pub project: Option<Project>,
     pub protection: Option<Protection>,
+    /// The app or terminal that started the primary process, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
 }
 
 impl Listener {
@@ -157,7 +222,7 @@ impl Listener {
             if p.always_show {
                 return false;
             }
-            if p.level == ProtectionLevel::System {
+            if matches!(p.level, ProtectionLevel::Os | ProtectionLevel::System) {
                 return true;
             }
         }
