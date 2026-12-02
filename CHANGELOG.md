@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. Versions follow [semver](https://semver.org).
 
-## [Unreleased] — 0.1.0
+## [0.1.0] — 2026-12-02
 
 ### Added
 - `strayport-core`: native listening-socket scan on macOS (`libproc`) and Windows (`GetExtendedTcpTable` + `sysinfo`), grouped by port across IPv4/IPv6 and multiple PIDs.

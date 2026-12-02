@@ -1,12 +1,23 @@
 name: Release
 
-# Pushing a tag like `v0.1.0` builds every platform and publishes a GitHub
-# Release. Running it by hand (Actions → Release → Run workflow) builds the
-# same files as downloadable artifacts without publishing anything.
+# Builds every platform and attaches the files to a GitHub Release.
+# - Publishing a release on GitHub (or pushing a `v*` tag): builds and uploads
+#   the files. A release written by hand keeps its notes; if none exists yet,
+#   one is created with notes from CHANGELOG.md.
+# - Running it by hand (Actions → Release → Run workflow): builds the same
+#   files as downloadable artifacts without publishing anything.
 on:
+  release:
+    types: [published]
   push:
     tags: ["v*"]
   workflow_dispatch:
+
+# Publishing a release on GitHub also creates its tag, which fires both
+# triggers; run once per tag.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -94,10 +105,14 @@ jobs:
           ' CHANGELOG.md > notes.md
           [ -s notes.md ] || echo "See CHANGELOG.md." > notes.md
           cat notes.md
-      - name: Create release
+      - name: Create or update release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --title "Strayport $GITHUB_REF_NAME" \
-            --notes-file notes.md
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --title "Strayport $GITHUB_REF_NAME" \
+              --notes-file notes.md
+          fi
