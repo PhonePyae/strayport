@@ -1,0 +1,35 @@
+[package]
+name = "strayport-core"
+description = "Core library for Strayport: native port scanning, project detection and process control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+dirs = "6"
+thiserror = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+sysinfo = { version = "0.37", default-features = false, features = ["system", "user"] }
+windows-sys = { version = "0.60", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+criterion = { version = "0.7", default-features = false }
+
+[[bench]]
+name = "scan"
+harness = false

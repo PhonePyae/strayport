@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: test
+        run: cargo test --workspace
+      - name: release build
+        run: cargo build --release -p strayport-cli
+      - name: binary size
+        shell: bash
+        run: |
+          bin=target/release/strayport
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          size=$(wc -c < "$bin")
+          echo "strayport release binary: $size bytes"
+          if [ "$size" -gt 3145728 ]; then echo "::error::CLI binary exceeds 3 MB"; exit 1; fi
+      - name: smoke test
+        run: |
+          cargo run --release -p strayport-cli -- list --all
+          cargo run --release -p strayport-cli -- bench --runs 50
