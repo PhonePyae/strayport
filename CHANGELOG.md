@@ -13,4 +13,6 @@ All notable changes to this project are documented here. Versions follow [semver
 - Interactive TUI with background scanning every 2 s, filtering, a details pane and kill confirmation.
 - macOS socket scan runs across up to 4 threads, and project detection reads each folder once, caches every folder it visits and skips system/app locations. A one-off `strayport list` scans in about 3–6 ms even on an idle Mac.
 - `list` output uses the same colours as the TUI and word-wraps notices.
+- Release workflow: a `v*` tag publishes a GitHub Release with a macOS universal binary, Windows x64 and ARM64 zips, and SHA-256 checksums.
+- README: download links for every platform, light/dark logo, notes for unsigned builds.
 - Criterion benchmarks, integration tests (real listeners, kill a spawned child), and a CI workflow for macOS and Windows.

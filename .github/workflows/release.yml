@@ -1,0 +1,103 @@
+name: Release
+
+# Pushing a tag like `v0.1.0` builds every platform and publishes a GitHub
+# Release. Running it by hand (Actions → Release → Run workflow) builds the
+# same files as downloadable artifacts without publishing anything.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macOS universal
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Build
+        run: |
+          cargo build --release -p strayport-cli --target aarch64-apple-darwin
+          cargo build --release -p strayport-cli --target x86_64-apple-darwin
+      - name: Package
+        run: |
+          mkdir -p dist/strayport
+          lipo -create -output dist/strayport/strayport \
+            target/aarch64-apple-darwin/release/strayport \
+            target/x86_64-apple-darwin/release/strayport
+          lipo -info dist/strayport/strayport
+          dist/strayport/strayport --version
+          cp README.md LICENSE dist/strayport/
+          tar -czf dist/strayport-macos-universal.tar.gz -C dist/strayport strayport README.md LICENSE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strayport-macos-universal
+          path: dist/strayport-macos-universal.tar.gz
+
+  windows:
+    name: Windows ${{ matrix.arch }}
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release -p strayport-cli --target ${{ matrix.target }}
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/strayport | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/strayport.exe dist/strayport/
+          Copy-Item README.md, LICENSE dist/strayport/
+          if ("${{ matrix.arch }}" -eq "x64") { dist/strayport/strayport.exe --version }
+          Compress-Archive -Path dist/strayport/* -DestinationPath dist/strayport-windows-${{ matrix.arch }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strayport-windows-${{ matrix.arch }}
+          path: dist/strayport-windows-${{ matrix.arch }}.zip
+
+  publish:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum strayport-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Release notes from CHANGELOG.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '
+            /^## / { if (found) exit; if (index($0, v)) { found=1; next } }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "See CHANGELOG.md." > notes.md
+          cat notes.md
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "Strayport $GITHUB_REF_NAME" \
+            --notes-file notes.md
