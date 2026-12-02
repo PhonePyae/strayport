@@ -27,32 +27,55 @@ It's a single 1.2 MB binary for macOS and Windows. It reads sockets straight fro
 
 ## Install
 
-| Platform | Download |
-| --- | --- |
-| macOS (Apple Silicon and Intel) | [strayport-macos-universal.tar.gz](https://github.com/PhonePyae/strayport/releases/latest/download/strayport-macos-universal.tar.gz) |
-| Windows x64 | [strayport-windows-x64.zip](https://github.com/PhonePyae/strayport/releases/latest/download/strayport-windows-x64.zip) |
-| Windows ARM64 | [strayport-windows-arm64.zip](https://github.com/PhonePyae/strayport/releases/latest/download/strayport-windows-arm64.zip) |
+### macOS
 
-All versions and checksums are on the [releases page](https://github.com/PhonePyae/strayport/releases).
+With [Homebrew](https://brew.sh):
 
-**macOS:** install from the terminal in one step:
+```sh
+brew install PhonePyae/tap/strayport
+```
+
+Or without Homebrew:
 
 ```sh
 sudo mkdir -p /usr/local/bin
 curl -fsSL https://github.com/PhonePyae/strayport/releases/latest/download/strayport-macos-universal.tar.gz | sudo tar -xz -C /usr/local/bin strayport
 ```
 
-If you downloaded the file in a browser instead and macOS says it can't verify the developer, run `xattr -d com.apple.quarantine strayport` once. Builds aren't signed yet.
+Both work on Apple Silicon and Intel Macs. Update with `brew upgrade strayport`, or run the same command again.
 
-**Windows:** unzip, then move `strayport.exe` to a folder on your `PATH`. If SmartScreen warns about an unrecognized app, choose **More info → Run anyway**. Builds aren't signed yet.
+<details>
+<summary>Prefer to download the file?</summary>
 
-**With Cargo** (Rust 1.88 or newer):
+Get [strayport-macos-universal.tar.gz](https://github.com/PhonePyae/strayport/releases/latest/download/strayport-macos-universal.tar.gz), unzip it, and move `strayport` to a folder on your `PATH`, such as `/usr/local/bin`.
+
+Builds aren't signed with an Apple Developer ID yet, so macOS blocks files downloaded in a browser. Either open **System Settings → Privacy & Security**, find the message about strayport and click **Open Anyway**, or run this once in the folder that contains it:
+
+```sh
+xattr -d com.apple.quarantine strayport
+```
+
+The two commands above don't hit this.
+</details>
+
+### Windows
+
+Download the zip for your PC, unzip it, and move `strayport.exe` to a folder on your `PATH`.
+
+| PC | Download |
+| --- | --- |
+| Most Windows PCs (x64) | [strayport-windows-x64.zip](https://github.com/PhonePyae/strayport/releases/latest/download/strayport-windows-x64.zip) |
+| Windows on ARM | [strayport-windows-arm64.zip](https://github.com/PhonePyae/strayport/releases/latest/download/strayport-windows-arm64.zip) |
+
+If SmartScreen warns about an unrecognized app, choose **More info → Run anyway**. Builds aren't signed yet.
+
+### From source
 
 ```sh
 cargo install --git https://github.com/PhonePyae/strayport strayport-cli
 ```
 
-Homebrew (`brew install PhonePyae/tap/strayport`), Scoop and winget packages are planned.
+Needs Rust 1.88 or newer. Every release, with checksums, is on the [releases page](https://github.com/PhonePyae/strayport/releases).
 
 ## Usage
 

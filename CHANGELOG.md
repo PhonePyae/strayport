@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here. Versions follow [semver](https://semver.org).
 
+## [Unreleased]
+
+### Added
+- Homebrew tap: `brew install PhonePyae/tap/strayport` (also installs a `stray` alias). The release workflow updates it on every release.
+
+### Changed
+- Release workflow builds once per published release and no longer creates releases itself; write the notes on GitHub and the files are attached automatically.
+
 ## [0.1.0] — 2026-12-02
 
 ### Added
