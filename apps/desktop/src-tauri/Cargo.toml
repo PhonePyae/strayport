@@ -1,7 +1,7 @@
 [package]
 name = "strayport-desktop"
 description = "Strayport desktop app: menu bar (macOS) and system tray (Windows)"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/PhonePyae/strayport"
@@ -24,6 +24,8 @@ tauri-plugin-positioner = { version = "2", features = ["tray-icon"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri-plugin-updater = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-autostart = "2"
 
 [profile.release]
 lto = true

@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here. Versions follow [semver](https://semver.org).
 
+## [0.4.0] — Unreleased
+
+### Added
+- Desktop notifications: when a server looks forgotten (on by default; several at once become one summary, and idle servers are only reported once the idle check has enough samples), and optionally when a dev server starts. Settings in the app, or `[notify]` in `config.toml`.
+- Open at login (desktop): a switch in settings. The app starts hidden in the menu bar / tray.
+- Settings panel grouped into "Notify me when" and "General"; every switch saves immediately.
+
+### Fixed
+- Desktop: an empty bar showed under the search box when no update was available.
+- `config.toml` is now forward compatible. Settings from a newer version (like `[notify]` written by the 0.4 app) are ignored instead of stopping an older CLI with "unknown field", and saving from the app keeps settings it doesn't know. Upgrading from 0.3.0 or earlier: if an older `strayport` reports an unknown field, upgrade it (`brew upgrade strayport`) or delete that section.
+
 ## [0.3.0] — 2026-12-03
 
 ### Added

@@ -63,6 +63,7 @@ interface Config {
   kill: unknown;
   stale: { older_than: string };
   update: { check: boolean };
+  notify: { forgotten: boolean; new_servers: boolean };
 }
 
 interface UpdateAvailable {
@@ -377,6 +378,9 @@ async function toggleSettings() {
   }
   try {
     const config = await invoke<Config>("get_config");
+    const autostart = await invoke<boolean>("get_autostart").catch(() => false);
+    const box = (id: string, on: boolean, text: string) =>
+      `<label class="check"><input id="${id}" type="checkbox" ${on ? "checked" : ""} /> ${text}</label>`;
     settingsEl.innerHTML = `
       <label for="older-than">Forgotten after idle for</label>
       <div class="field">
@@ -384,7 +388,12 @@ async function toggleSettings() {
         <button class="btn primary" data-action="save-settings">Save</button>
       </div>
       <div class="hint">Like 30m, 2h or 1d. Saved to the same config file the strayport CLI reads.</div>
-      <label class="check"><input id="auto-update" type="checkbox" ${config.update.check ? "checked" : ""} /> Check for updates automatically</label>
+      <div class="group">Notify me when</div>
+      ${box("notify-forgotten", config.notify.forgotten, "A server looks forgotten")}
+      ${box("notify-new", config.notify.new_servers, "A dev server starts")}
+      <div class="group">General</div>
+      ${box("autostart", autostart, "Open at login")}
+      ${box("auto-update", config.update.check, "Check for updates automatically")}
       <div class="about">
         <span>Strayport ${esc(state.version)}</span>
         <button class="btn" data-action="update-check">Check for updates</button>
@@ -403,6 +412,10 @@ async function saveSettings() {
   const input = $<HTMLInputElement>("older-than");
   config.stale.older_than = input.value.trim();
   config.update = { check: $<HTMLInputElement>("auto-update").checked };
+  config.notify = {
+    forgotten: $<HTMLInputElement>("notify-forgotten").checked,
+    new_servers: $<HTMLInputElement>("notify-new").checked,
+  };
   const err = $<HTMLElement>("settings-error");
   try {
     await invoke("set_config", { config });
@@ -499,17 +512,31 @@ document.addEventListener("keydown", (ev) => {
   }
 });
 
-// The update checkbox saves straight away (unlike the idle field, which has
-// its own Save button).
+// Checkboxes save straight away (unlike the idle field, which has its own
+// Save button).
+const CONFIG_BOXES: Record<string, [(c: Config, on: boolean) => void, string, string]> = {
+  "auto-update": [(c, on) => (c.update = { check: on }), "Strayport will check for updates", "Automatic update checks are off"],
+  "notify-forgotten": [(c, on) => (c.notify = { ...c.notify, forgotten: on }), "You'll be told about forgotten servers", "Forgotten-server notifications are off"],
+  "notify-new": [(c, on) => (c.notify = { ...c.notify, new_servers: on }), "You'll be told when a dev server starts", "New-server notifications are off"],
+};
+
 document.addEventListener("change", async (ev) => {
   const box = ev.target as HTMLInputElement;
-  if (box.id !== "auto-update") return;
-  const config = JSON.parse(settingsEl.dataset.config ?? "{}") as Config;
-  config.update = { check: box.checked };
   try {
+    if (box.id === "autostart") {
+      const on = await invoke<boolean>("set_autostart", { enabled: box.checked });
+      box.checked = on;
+      toast(on ? "Strayport will open at login" : "Strayport won't open at login", "ok");
+      return;
+    }
+    const entry = CONFIG_BOXES[box.id];
+    if (!entry) return;
+    const [apply, onText, offText] = entry;
+    const config = JSON.parse(settingsEl.dataset.config ?? "{}") as Config;
+    apply(config, box.checked);
     await invoke("set_config", { config });
     settingsEl.dataset.config = JSON.stringify(config);
-    toast(box.checked ? "Strayport will check for updates" : "Automatic update checks are off", "ok");
+    toast(box.checked ? onText : offText, "ok");
   } catch (e) {
     box.checked = !box.checked;
     toast(String(e), "error");

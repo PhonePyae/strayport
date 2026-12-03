@@ -128,9 +128,16 @@ Strayport also tells you where each server came from: `from iTerm2`, `from Claud
 
 A menu bar app for macOS and a system tray app for Windows, built on the same core as the CLI, so it shows the same ports with the same rules. Click the icon to see what's listening, stop a server with two clicks, and clean up forgotten servers in one go. It follows your system's light or dark mode and stays out of the Dock and taskbar.
 
+It can tell you when a server looks forgotten (and, if you like, whenever a dev server starts), and it can open at login so it's always in the menu bar. Both are switches in its settings.
+
 When a new version is out, the app offers it at the top of the window: click **Update**, then **Restart to update**. Updates are signed and checked before they're installed. Your version is shown at the bottom of the window and in settings.
 
-The `.dmg` (macOS, Apple Silicon and Intel) and the Windows installer come with the next release.
+| | Download |
+| --- | --- |
+| macOS (Apple Silicon and Intel) | [Strayport-macos-universal.dmg](https://github.com/PhonePyae/strayport/releases/latest/download/Strayport-macos-universal.dmg) |
+| Windows 10/11 (x64) | [Strayport-windows-x64-setup.exe](https://github.com/PhonePyae/strayport/releases/latest/download/Strayport-windows-x64-setup.exe) or [.msi](https://github.com/PhonePyae/strayport/releases/latest/download/Strayport-windows-x64.msi) |
+
+The app isn't signed with an Apple or Microsoft certificate yet. On macOS, the first time you open it, right-click Strayport in Applications and choose **Open** (or use **System Settings → Privacy & Security → Open Anyway**). On Windows, choose **More info → Run anyway** if SmartScreen appears.
 
 ## Safe by default
 
@@ -158,6 +165,10 @@ older_than = "2h"             # how long a server must be idle to count as forgo
 
 [update]
 check = true                  # look for new releases on GitHub
+
+[notify]                      # desktop app notifications
+forgotten   = true            # a server looks forgotten
+new_servers = false           # a dev server starts listening
 ```
 
 The update check asks GitHub for the latest release and sends nothing else. The interactive view checks at most once a day and the desktop app every few hours. `strayport list` and the other commands never go online.
@@ -182,7 +193,7 @@ Windows numbers against `netstat -ano` will be added once they're measured.
 | | macOS (Apple Silicon, Intel) | Windows 10/11 (x64, ARM64) |
 | --- | --- | --- |
 | CLI and interactive view | Yes | Yes |
-| Menu bar / tray app | Next release | Next release |
+| Menu bar / tray app | Yes | Yes (x64) |
 
 ## Building from source
 

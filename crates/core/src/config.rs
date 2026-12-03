@@ -18,14 +18,22 @@
 //!
 //! [update]
 //! check = true                  # look for new releases on GitHub
+//!
+//! [notify]                      # desktop app notifications
+//! forgotten   = true            # a server becomes forgotten
+//! new_servers = false           # a dev server starts listening
 //! ```
+//!
+//! **Forward compatible.** The CLI and the desktop app update separately, so
+//! a newer one may write settings an older one doesn't know. Unknown settings
+//! are ignored when reading and kept when saving, never an error.
 
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ProtectConfig {
     pub processes: Vec<String>,
     pub stale_only: Vec<String>,
@@ -34,7 +42,7 @@ pub struct ProtectConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct KillConfig {
     pub grace_period_ms: u64,
 }
@@ -48,7 +56,7 @@ impl Default for KillConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct StaleConfig {
     /// Idle threshold, e.g. `"2h"` or `"90m"`.
     pub older_than: String,
@@ -70,7 +78,7 @@ impl StaleConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct UpdateConfig {
     /// Look for new releases (the TUI once a day, the desktop app every few
     /// hours). `strayport update` and "Check for updates" always check.
@@ -83,13 +91,32 @@ impl Default for UpdateConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotifyConfig {
+    /// Notify when a server newly counts as forgotten.
+    pub forgotten: bool,
+    /// Notify when a dev server starts listening.
+    pub new_servers: bool,
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        Self {
+            forgotten: true,
+            new_servers: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Config {
     pub protect: ProtectConfig,
     pub kill: KillConfig,
     pub stale: StaleConfig,
     pub update: UpdateConfig,
+    pub notify: NotifyConfig,
 }
 
 impl Config {
@@ -121,15 +148,34 @@ impl Config {
                 message: "could not find a config directory".into(),
             });
         };
-        let text = toml::to_string_pretty(self).map_err(|e| Error::Config {
-            path: path.display().to_string(),
-            message: e.to_string(),
-        })?;
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = self
+            .to_toml_keeping(&existing)
+            .map_err(|message| Error::Config {
+                path: path.display().to_string(),
+                message,
+            })?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         std::fs::write(&path, text)?;
         Ok(())
+    }
+
+    /// Serialize, keeping any settings in `existing` this version doesn't
+    /// know about (written by a newer Strayport).
+    pub fn to_toml_keeping(&self, existing: &str) -> std::result::Result<String, String> {
+        let ours = toml::Table::try_from(self).map_err(|e| e.to_string())?;
+        let mut merged: toml::Table = existing.parse().unwrap_or_default();
+        for (section, value) in ours {
+            match (merged.get_mut(&section), value) {
+                (Some(toml::Value::Table(old)), toml::Value::Table(new)) => old.extend(new),
+                (_, value) => {
+                    merged.insert(section, value);
+                }
+            }
+        }
+        toml::to_string_pretty(&merged).map_err(|e| e.to_string())
     }
 
     /// Load the config file, or defaults if it doesn't exist.
@@ -186,7 +232,25 @@ mod tests {
     }
 
     #[test]
-    fn rejects_typos() {
-        assert!(Config::parse("[protect]\nproceses = []\n").is_err());
+    fn ignores_settings_from_newer_versions() {
+        let c = Config::parse(
+            "[stale]\nolder_than = \"3h\"\nfuture_key = 1\n[someday]\nshiny = true\n",
+        )
+        .unwrap();
+        assert_eq!(c.stale.older_than, "3h");
+    }
+
+    #[test]
+    fn saving_keeps_unknown_settings() {
+        let existing = "[stale]\nolder_than = \"3h\"\nfuture_key = 1\n\n[someday]\nshiny = true\n";
+        let mut c = Config::parse(existing).unwrap();
+        c.stale.older_than = "45m".into();
+        let text = c.to_toml_keeping(existing).unwrap();
+        assert!(text.contains("future_key = 1"), "{text}");
+        assert!(text.contains("[someday]"), "{text}");
+        let back = Config::parse(&text).unwrap();
+        assert_eq!(back.stale.older_than, "45m");
+        // Garbage in the old file never blocks saving.
+        assert!(c.to_toml_keeping("not [valid").is_ok());
     }
 }

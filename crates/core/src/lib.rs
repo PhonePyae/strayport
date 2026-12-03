@@ -6,6 +6,7 @@ pub mod display;
 pub mod error;
 pub mod kill;
 pub mod model;
+pub mod notify;
 pub mod origin;
 pub mod project;
 pub mod protect;

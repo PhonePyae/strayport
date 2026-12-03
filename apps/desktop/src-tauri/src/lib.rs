@@ -12,6 +12,7 @@ use strayport_core::display::{
 };
 use strayport_core::kill::{self, KillPlan, KillResult};
 use strayport_core::model::Listener;
+use strayport_core::notify::{Notice, NoticeTracker};
 use strayport_core::protect::Os;
 use strayport_core::stale::{StaleReport, StaleTracker};
 use strayport_core::sys::ProcessSource;
@@ -20,6 +21,8 @@ use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_positioner::{Position, WindowExt};
 use tauri_plugin_updater::UpdaterExt;
 
@@ -52,6 +55,9 @@ struct KillSummary {
 struct Core {
     scanner: Scanner,
     tracker: Mutex<StaleTracker>,
+    notices: Mutex<NoticeTracker>,
+    /// Notifications waiting for the scan loop to show them.
+    pending: Mutex<Vec<Notice>>,
     config: Mutex<Config>,
     latest: Mutex<Option<(Scan, StaleReport, Snapshot)>>,
     visible: AtomicBool,
@@ -68,7 +74,8 @@ impl Core {
             .unwrap_or(strayport_core::stale::DEFAULT_OLDER_THAN_SECS)
     }
 
-    /// Scan, update the idle samples, and build the snapshot.
+    /// Scan, update the idle samples, queue any notifications this scan
+    /// calls for, and build the snapshot.
     fn refresh(&self) -> Result<Snapshot, String> {
         let scan = self.scanner.scan().map_err(|e| e.to_string())?;
         let report = {
@@ -83,6 +90,19 @@ impl Core {
             )
         };
         let home = home_dir();
+        let notify = self
+            .config
+            .lock()
+            .map(|c| c.notify.clone())
+            .unwrap_or_default();
+        let notices = self
+            .notices
+            .lock()
+            .map(|mut t| t.update(&scan, &report, &notify, home.as_deref()))
+            .unwrap_or_default();
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.extend(notices);
+        }
         let snapshot = Snapshot {
             listeners: display::views(&scan, &report, home.as_deref(), now_secs()),
             forgotten: report.servers.len(),
@@ -134,6 +154,22 @@ fn start_scanning(app: AppHandle, core: Shared, wake: mpsc::Receiver<()>) {
     std::thread::spawn(move || loop {
         match core.refresh() {
             Ok(snapshot) => {
+                let notices = core
+                    .pending
+                    .lock()
+                    .map(|mut p| std::mem::take(&mut *p))
+                    .unwrap_or_default();
+                for n in notices {
+                    if let Err(e) = app
+                        .notification()
+                        .builder()
+                        .title(n.title)
+                        .body(n.body)
+                        .show()
+                    {
+                        eprintln!("strayport: notification failed: {e}");
+                    }
+                }
                 update_tray(&app, &snapshot);
                 let _ = app.emit("snapshot", &snapshot);
             }
@@ -427,6 +463,25 @@ async fn install_update(app: AppHandle) -> Result<String, String> {
     Ok(version)
 }
 
+/// Whether Strayport opens at login (a LaunchAgent on macOS, the Run key on
+/// Windows). The OS setting is the source of truth, so it's not in config.
+#[tauri::command]
+fn get_autostart(app: AppHandle) -> Result<bool, String> {
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let manager = app.autolaunch();
+    if enabled {
+        manager.enable()
+    } else {
+        manager.disable()
+    }
+    .map_err(|e| e.to_string())?;
+    manager.is_enabled().map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn restart_app(app: AppHandle) {
     app.restart();
@@ -472,6 +527,8 @@ pub fn run() {
     let core: Shared = Arc::new(Core {
         scanner: Scanner::new(&config),
         tracker: Mutex::new(StaleTracker::new()),
+        notices: Mutex::new(NoticeTracker::new()),
+        pending: Mutex::new(Vec::new()),
         config: Mutex::new(config),
         latest: Mutex::new(None),
         visible: AtomicBool::new(false),
@@ -481,6 +538,12 @@ pub fn run() {
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_positioner::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_notification::init())
+        // Opened at login: start hidden in the menu bar / tray.
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--hidden"]),
+        ))
         .manage(core.clone())
         .invoke_handler(tauri::generate_handler![
             snapshot,
@@ -496,7 +559,9 @@ pub fn run() {
             app_version,
             check_update,
             install_update,
-            restart_app
+            restart_app,
+            get_autostart,
+            set_autostart
         ])
         .setup(move |app| {
             // Menu bar app: no Dock icon.
