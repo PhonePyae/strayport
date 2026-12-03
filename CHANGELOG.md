@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. Versions follow [semver](https://semver.org).
 
-## [0.3.0] — Unreleased
+## [0.3.0] — 2026-12-03
 
 ### Added
 - `strayport stale [--kill] [--older-than 2h] [--json]`: finds forgotten dev servers, either orphaned (the terminal or launcher that started them is gone) or idle (up past the threshold with no client connections). `--kill` stops them with their launchers.
