@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. Versions follow [semver](https://semver.org).
 
-## [0.4.0] — Unreleased
+## [0.4.0] — 2026-12-03
 
 ### Added
 - Desktop notifications: when a server looks forgotten (on by default; several at once become one summary, and idle servers are only reported once the idle check has enough samples), and optionally when a dev server starts. Settings in the app, or `[notify]` in `config.toml`.
